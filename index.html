@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="IFC Revit Lite - trình xem và chỉnh sửa IFC chạy hoàn toàn trong trình duyệt, dùng IFClite." />
+  <title>IFC Revit Lite</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.181.2/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.181.2/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <header class="titlebar">
+      <div class="brand"><span class="brand-mark">I</span><b>IFC Revit Lite</b><span class="model-name" id="modelName">Chưa mở mô hình</span></div>
+      <div class="quick-actions">
+        <button class="icon-btn" id="undoBtn" title="Hoàn tác (Ctrl+Z)" disabled>↶</button>
+        <button class="icon-btn" id="redoBtn" title="Làm lại (Ctrl+Y)" disabled>↷</button>
+        <span class="divider"></span>
+        <button class="icon-btn" id="helpBtn" title="Trợ giúp">?</button>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="Ribbon tabs">
+      <button class="tab active" data-tab="file">Tệp</button>
+      <button class="tab" data-tab="modify">Sửa đổi</button>
+      <button class="tab" data-tab="view">Khung nhìn</button>
+      <button class="tab" data-tab="analyze">Phân tích</button>
+    </nav>
+
+    <section class="ribbon" id="ribbon">
+      <div class="ribbon-panel" data-panel="file">
+        <button class="tool large primary" id="openBtn"><span>📂</span><b>Mở IFC</b><small>Ctrl+O</small></button>
+        <button class="tool large" id="exportBtn" disabled><span>💾</span><b>Xuất IFC</b><small>Ctrl+S</small></button>
+        <button class="tool" id="exportGlbBtn" disabled><span>⬡</span><b>Xuất GLB</b></button>
+        <div class="panel-label">Mô hình</div>
+      </div>
+      <div class="ribbon-panel hidden" data-panel="modify">
+        <button class="tool active" data-mode="select"><span>↖</span><b>Chọn</b></button>
+        <button class="tool" id="moveBtn" disabled><span>✥</span><b>Di chuyển</b></button>
+        <button class="tool" id="rotateBtn" disabled><span>↻</span><b>Xoay</b></button>
+        <button class="tool" id="hideBtn" disabled><span>◉</span><b>Ẩn</b></button>
+        <button class="tool" id="isolateBtn" disabled><span>◎</span><b>Cô lập</b></button>
+        <button class="tool" id="resetVisibilityBtn"><span>◌</span><b>Hiện tất cả</b></button>
+        <div class="panel-label">Chỉnh sửa & hiển thị</div>
+      </div>
+      <div class="ribbon-panel hidden" data-panel="view">
+        <button class="tool" id="fitBtn"><span>⌗</span><b>Vừa màn hình</b></button>
+        <button class="tool" id="homeBtn"><span>⌂</span><b>Phối cảnh</b></button>
+        <button class="tool" id="topBtn"><span>▱</span><b>Mặt bằng</b></button>
+        <button class="tool" id="frontBtn"><span>▥</span><b>Mặt đứng</b></button>
+        <button class="tool" id="wireBtn"><span>◇</span><b>Khung dây</b></button>
+        <button class="tool" id="sectionBtn"><span>◩</span><b>Mặt cắt</b></button>
+        <div class="panel-label">Khung nhìn</div>
+      </div>
+      <div class="ribbon-panel hidden" data-panel="analyze">
+        <button class="tool" id="measureBtn" data-mode="measure"><span>📏</span><b>Đo khoảng cách</b></button>
+        <button class="tool" id="statsBtn"><span>Σ</span><b>Thống kê</b></button>
+        <button class="tool" id="validateBtn"><span>✓</span><b>Kiểm tra IFC</b></button>
+        <div class="panel-label">Phân tích</div>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <aside class="sidebar left-sidebar">
+        <section class="pane browser-pane">
+          <div class="pane-title"><b>Trình duyệt dự án</b><button class="collapse-btn" title="Thu gọn">−</button></div>
+          <div class="browser-search"><input id="treeSearch" placeholder="Tìm loại hoặc phần tử…" /><span>⌕</span></div>
+          <div id="modelTree" class="tree empty-state">
+            <div class="empty-icon">🏗</div>
+            <p>Mở một tệp IFC để xem cây mô hình.</p>
+          </div>
+        </section>
+      </aside>
+
+      <section class="viewport-wrap" id="dropZone">
+        <div class="viewport-toolbar">
+          <button id="orbitBtn" class="view-tool active" title="Quỹ đạo">⟳</button>
+          <button id="panBtn" class="view-tool" title="Pan">✋</button>
+          <button id="zoomBtn" class="view-tool" title="Zoom">⌕</button>
+          <span class="divider"></span>
+          <button id="toggleGridBtn" class="view-tool active" title="Lưới">#</button>
+          <button id="toggleAxesBtn" class="view-tool active" title="Trục">XYZ</button>
+        </div>
+        <canvas id="viewport" aria-label="Khung nhìn IFC 3D"></canvas>
+        <div class="view-cube" id="viewCube" title="Về phối cảnh"><span>TRÊN</span><b>3D</b><i>TRƯỚC</i></div>
+        <div class="drop-overlay" id="dropOverlay"><div><b>Thả tệp IFC vào đây</b><small>.ifc · IFC2X3 · IFC4 · IFC4X3</small></div></div>
+        <div class="welcome" id="welcome">
+          <div class="welcome-mark">IFC</div>
+          <h1>IFC Revit Lite</h1>
+          <p>Xem 3D, chọn đối tượng, chỉnh sửa thuộc tính và xuất lại IFC ngay trong trình duyệt.</p>
+          <button class="welcome-open" id="welcomeOpenBtn">Mở tệp IFC</button>
+          <small>Dữ liệu được xử lý cục bộ, không tải lên máy chủ.</small>
+        </div>
+        <div class="loading hidden" id="loadingPanel">
+          <div class="spinner"></div><b id="loadingTitle">Đang nạp mô hình…</b>
+          <div class="progress-track"><i id="progressBar"></i></div><small id="loadingDetail">Khởi tạo IFClite</small>
+        </div>
+        <div class="section-panel hidden" id="sectionPanel">
+          <b>Mặt cắt</b>
+          <select id="sectionAxis"><option value="x">X</option><option value="y" selected>Y</option><option value="z">Z</option></select>
+          <input id="sectionSlider" type="range" min="0" max="100" value="50" />
+          <button id="flipSectionBtn">Đảo</button><button id="closeSectionBtn">×</button>
+        </div>
+        <div class="measure-label hidden" id="measureLabel">0.000 m</div>
+        <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+      </section>
+
+      <aside class="sidebar right-sidebar">
+        <section class="pane properties-pane">
+          <div class="pane-title"><b>Thuộc tính</b><span id="selectionBadge">Không chọn</span></div>
+          <div id="properties" class="properties empty-state">
+            <div class="empty-icon">▦</div><p>Chọn một phần tử để xem và sửa thuộc tính.</p>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="statusbar">
+      <div><span class="status-dot" id="statusDot"></span><span id="statusText">Sẵn sàng</span></div>
+      <div class="status-center"><span id="selectionStatus">Không có lựa chọn</span></div>
+      <div><span id="entityCount">0 phần tử</span><span class="divider"></span><span id="fpsStatus">WebGPU/WebGL</span></div>
+    </footer>
+  </div>
+
+  <input type="file" id="fileInput" accept=".ifc,.ifczip" hidden />
+
+  <dialog id="transformDialog">
+    <form method="dialog" id="transformForm">
+      <div class="dialog-title"><b id="transformTitle">Di chuyển phần tử</b><button value="cancel">×</button></div>
+      <p id="transformHint">Nhập độ dời theo trục của khung nhìn (m).</p>
+      <div class="field-grid" id="moveFields">
+        <label>X (m)<input name="x" type="number" step="0.01" value="0" /></label>
+        <label>Y (m)<input name="y" type="number" step="0.01" value="0" /></label>
+        <label>Z (m)<input name="z" type="number" step="0.01" value="0" /></label>
+      </div>
+      <div class="field-grid hidden" id="rotateFields"><label>Góc quanh Z (°)<input name="angle" type="number" step="1" value="0" /></label></div>
+      <div class="dialog-actions"><button value="cancel">Hủy</button><button id="applyTransformBtn" value="default" class="primary">Áp dụng</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="infoDialog">
+    <form method="dialog">
+      <div class="dialog-title"><b id="infoTitle">Thông tin</b><button value="cancel">×</button></div>
+      <div id="infoContent" class="info-content"></div>
+      <div class="dialog-actions"><button value="cancel" class="primary">Đóng</button></div>
+    </form>
+  </dialog>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
