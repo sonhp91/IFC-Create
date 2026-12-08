@@ -10,6 +10,7 @@ const state = {
   THREE: null, scene: null, camera: null, renderer: null, controls: null,
   raycaster: null, pointer: null, modelGroup: null, meshesById: new Map(),
   bounds: null, grid: null, axes: null, geometryProcessor: null, animationId: null,
+  geometryBackend: '',
 };
 
 const els = {
@@ -21,16 +22,47 @@ const els = {
   dropZone: $('#dropZone'), sectionPanel: $('#sectionPanel'), measureLabel: $('#measureLabel'),
 };
 
+// Keep CDN URLs unversioned on purpose: IFClite packages do not share the
+// viewer application's version number. jsDelivr resolves each package to its
+// current published version and its +esm endpoint pins transitive dependencies
+// in the generated module. The old build incorrectly requested 1.33.1 for
+// geometry/wasm, which does not exist on npm.
+const IFC_LITE_CDN = Object.freeze({
+  geometryModules: [
+    'https://cdn.jsdelivr.net/npm/@ifc-lite/geometry/+esm',
+    'https://esm.sh/@ifc-lite/geometry?bundle',
+  ],
+  wasmModules: [
+    'https://cdn.jsdelivr.net/npm/@ifc-lite/wasm/+esm',
+    'https://esm.sh/@ifc-lite/wasm?bundle',
+  ],
+  wasmBinaries: [
+    // The first URL is IFClite's documented no-build/jsDelivr path. The root
+    // subpath is also published by newer package export maps, so keep both.
+    'https://cdn.jsdelivr.net/npm/@ifc-lite/wasm/pkg/ifc-lite_bg.wasm',
+    'https://cdn.jsdelivr.net/npm/@ifc-lite/wasm/ifc-lite_bg.wasm',
+    'https://unpkg.com/@ifc-lite/wasm/pkg/ifc-lite_bg.wasm',
+    'https://unpkg.com/@ifc-lite/wasm/ifc-lite_bg.wasm',
+  ],
+});
+
+function setText(el, text) { if (el) el.textContent = text; }
+function setStyle(el, property, value) { if (el?.style) el.style[property] = value; }
+function updateProgress(detail, percent) {
+  setText(els.loadingDetail, detail);
+  setStyle(els.progress, 'width', `${Math.max(2, Math.min(100, percent))}%`);
+}
+
 function toast(message, kind = 'info', duration = 3500) {
   const el = document.createElement('div'); el.className = `toast ${kind}`; el.textContent = message;
   $('#toastStack').append(el); setTimeout(() => el.remove(), duration);
 }
-function setStatus(text, kind = '') { els.statusText.textContent = text; els.statusDot.className = `status-dot ${kind}`; }
+function setStatus(text, kind = '') { setText(els.statusText, text); if (els.statusDot) els.statusDot.className = `status-dot ${kind}`; }
 function setLoading(show, title = '', detail = '', percent = 5) {
-  els.loading.classList.toggle('hidden', !show);
-  if (title) els.loadingTitle.textContent = title;
-  if (detail) els.loadingDetail.textContent = detail;
-  els.progress.style.width = `${Math.max(2, Math.min(100, percent))}%`;
+  els.loading?.classList.toggle('hidden', !show);
+  if (title) setText(els.loadingTitle, title);
+  if (detail) setText(els.loadingDetail, detail);
+  setStyle(els.progress, 'width', `${Math.max(2, Math.min(100, percent))}%`);
   setStatus(show ? detail : 'Sẵn sàng', show ? 'busy' : '');
 }
 function enableModelTools(on) {
@@ -156,18 +188,144 @@ function clearModel() {
   state.meshesById.clear(); state.hidden.clear(); state.isolated=null; state.selectedId=null; state.measurePoints=[]; clearMeasure();
 }
 async function loadGeometry(buffer) {
-  const [{ GeometryProcessor }, initWasmModule] = await Promise.all([
-    import('https://cdn.jsdelivr.net/npm/@ifc-lite/geometry@1.33.1/+esm'),
-    import('https://cdn.jsdelivr.net/npm/@ifc-lite/wasm@1.33.1/+esm')
-  ]);
-  const initWasm = initWasmModule.default; const wasmUrl='https://cdn.jsdelivr.net/npm/@ifc-lite/wasm@1.33.1/pkg/ifc-lite_bg.wasm';
-  try { await initWasm({ module_or_path: wasmUrl }); } catch (e) { if (!String(e).includes('already initialized')) throw e; }
-  const gp = new GeometryProcessor(); await gp.init(); state.geometryProcessor = gp;
-  const meshes=[]; let batches=0;
-  for await (const event of gp.processAdaptive(new Uint8Array(buffer))) {
-    if (event.type === 'batch') { meshes.push(...event.meshes); batches++; addMeshes(event.meshes); els.loadingDetail.textContent=`Đang tạo hình học · ${meshes.length.toLocaleString('vi-VN')} lưới`; els.progress.style.width=`${Math.min(90,25+batches*3)}%`; await new Promise(r=>setTimeout(r,0)); }
+  const bytes = new Uint8Array(buffer);
+  const highLevelErrors = [];
+
+  // Preferred path: GeometryProcessor provides worker streaming, RTC coordinate
+  // handling and the fastest first paint. It owns WASM initialization; importing
+  // @ifc-lite/wasm separately here caused the original GitHub Pages failure.
+  for (const moduleUrl of IFC_LITE_CDN.geometryModules) {
+    let gp;
+    try {
+      updateProgress('Đang tải bộ dựng hình IFClite…', 24);
+      const geometryModule = await import(moduleUrl);
+      if (typeof geometryModule.GeometryProcessor !== 'function') throw new Error('Thiếu export GeometryProcessor');
+      gp = new geometryModule.GeometryProcessor();
+      await gp.init();
+      state.geometryProcessor = gp;
+      state.geometryBackend = `GeometryProcessor · ${new URL(moduleUrl).hostname}`;
+
+      const meshes = []; let batches = 0;
+      // Explicit wasmUrls is the IFClite-documented static-host/CDN path.
+      const options = { wasmUrls: { wasm: IFC_LITE_CDN.wasmBinaries[0] } };
+      for await (const event of gp.processAdaptive(bytes, options)) {
+        if (event.type !== 'batch') continue;
+        meshes.push(...event.meshes); batches++;
+        addMeshes(event.meshes);
+        updateProgress(`Đang tạo hình học · ${meshes.length.toLocaleString('vi-VN')} lưới`, Math.min(92, 28 + batches * 3));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      if (!meshes.length) throw new Error('IFClite không trả về lưới hình học');
+      computeBoundsAndFit();
+      setText($('#fpsStatus'), state.geometryBackend);
+      return meshes;
+    } catch (error) {
+      highLevelErrors.push(`${moduleUrl}: ${error?.message || error}`);
+      console.warn('IFClite GeometryProcessor fallback:', error);
+      try { gp?.dispose?.(); } catch { /* no-op */ }
+      state.geometryProcessor = null;
+      clearModel();
+    }
   }
-  computeBoundsAndFit(); return meshes;
+
+  // Reliable no-worker fallback: use the official low-level WASM package and
+  // the documented pre-pass + processGeometryBatch API. This path is important
+  // on GitHub Pages where cross-origin module workers can be restricted.
+  try {
+    updateProgress('Đang chuyển sang IFClite WASM tương thích static hosting…', 30);
+    const meshes = await loadGeometryWithDirectWasm(bytes);
+    computeBoundsAndFit();
+    setText($('#fpsStatus'), state.geometryBackend);
+    return meshes;
+  } catch (error) {
+    const detail = [...highLevelErrors, `WASM trực tiếp: ${error?.message || error}`].join(' | ');
+    throw new Error(`Không thể dựng hình IFC 3D. ${detail}`);
+  }
+}
+
+async function initWasmModule(wasmModule, wasmUrl) {
+  const init = wasmModule.default;
+  if (typeof init !== 'function') throw new Error('Gói @ifc-lite/wasm không có hàm khởi tạo mặc định');
+  const attempts = [
+    // wasm-bindgen's stable browser signature is init(url). Newer releases also
+    // accept the object form; keep both for compatibility across IFClite builds.
+    () => init(wasmUrl),
+    () => init({ module_or_path: wasmUrl }),
+    () => init(),
+  ];
+  let lastError;
+  for (const attempt of attempts) {
+    try { return await attempt(); }
+    catch (error) {
+      // wasm-bindgen reports this when another path already initialized it.
+      if (/already initialized|already been instantiated/i.test(String(error))) return;
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+function copyWasmMesh(mesh) {
+  const color = mesh.color ? Array.from(mesh.color) : [.72, .75, .77, 1];
+  return {
+    expressId: Number(mesh.expressId),
+    ifcType: mesh.ifcType,
+    positions: new Float32Array(mesh.positions || []),
+    normals: new Float32Array(mesh.normals || []),
+    indices: new Uint32Array(mesh.indices || []),
+    color,
+  };
+}
+
+async function loadGeometryWithDirectWasm(bytes) {
+  let wasmModule, moduleUrl, lastError;
+  for (const candidate of IFC_LITE_CDN.wasmModules) {
+    try {
+      const imported = await import(candidate);
+      for (const wasmUrl of IFC_LITE_CDN.wasmBinaries) {
+        try { await initWasmModule(imported, wasmUrl); wasmModule = imported; moduleUrl = candidate; break; }
+        catch (error) { lastError = error; }
+      }
+      if (wasmModule) break;
+    } catch (error) { lastError = error; }
+  }
+  if (!wasmModule) throw lastError || new Error('Không khởi tạo được WASM');
+  if (typeof wasmModule.IfcAPI !== 'function') throw new Error('Gói WASM không có IfcAPI');
+
+  const api = new wasmModule.IfcAPI();
+  const allMeshes = [];
+  try {
+    const pre = api.buildPrePassOnce(bytes);
+    const totalJobs = Number(pre.totalJobs || 0);
+    if (!totalJobs) throw new Error('Mô hình không có công việc hình học');
+    const batchSize = 100;
+    for (let start = 0; start < totalJobs; start += batchSize) {
+      const end = Math.min(start + batchSize, totalJobs);
+      const jobs = pre.jobs.slice(start * 3, end * 3);
+      const collection = api.processGeometryBatch(
+        bytes, jobs, pre.unitScale,
+        pre.rtcOffset?.[0] ?? 0, pre.rtcOffset?.[1] ?? 0, pre.rtcOffset?.[2] ?? 0,
+        Boolean(pre.needsShift),
+        pre.voidKeys, pre.voidCounts, pre.voidValues,
+        pre.styleIds, pre.styleColors,
+      );
+      const batch = [];
+      try {
+        for (let i = 0; i < collection.length; i++) {
+          const mesh = collection.get(i);
+          try { batch.push(copyWasmMesh(mesh)); }
+          finally { mesh.free?.(); }
+        }
+      } finally { collection.free?.(); }
+      allMeshes.push(...batch); addMeshes(batch);
+      updateProgress(`Đang tạo hình học · ${allMeshes.length.toLocaleString('vi-VN')} lưới`, 32 + (end / totalJobs) * 60);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    api.clearPrePassCache?.();
+  } finally { api.free?.(); }
+  if (!allMeshes.length) throw new Error('WASM không trả về lưới hình học');
+  state.geometryBackend = `IFClite WASM · ${new URL(moduleUrl).hostname}`;
+  return allMeshes;
 }
 function addMeshes(meshes) {
   const THREE=state.THREE;
@@ -198,7 +356,7 @@ function setSelected(id, source='viewport') {
   for(const obj of state.meshesById.get(prev)||[]) { obj.material.emissive?.setHex(0); obj.material.color.copy(obj.userData.baseColor); }
   for(const obj of state.meshesById.get(id)||[]) { obj.material.emissive?.setHex(0x174860); obj.material.emissiveIntensity=.65; }
   $$('.tree-item.selected').forEach(x=>x.classList.remove('selected')); const row=document.querySelector(`.tree-item[data-id="${id}"]`); if(row){row.classList.add('selected'); if(source!=='tree') row.scrollIntoView({block:'nearest'});}
-  renderProperties(id); const rec=state.records.get(id); els.selectionBadge.textContent=id?`#${id}`:'Không chọn'; els.selectionStatus.textContent=id?`${rec?.type||'IFC'} · ${entityLabel(rec)}`:'Không có lựa chọn';
+  renderProperties(id); const rec=state.records.get(id); setText(els.selectionBadge,id?`#${id}`:'Không chọn'); setText(els.selectionStatus,id?`${rec?.type||'IFC'} · ${entityLabel(rec)}`:'Không có lựa chọn');
   ['#moveBtn','#rotateBtn','#hideBtn','#isolateBtn'].forEach(s=>$(s).disabled=!id); requestRender();
 }
 function onCanvasPointer(e) {
@@ -213,9 +371,9 @@ function updateClipping() {
   if(!state.bounds) return; const THREE=state.THREE, axis=state.section.axis, min=state.bounds.min[axis], max=state.bounds.max[axis], pos=min+(max-min)*state.section.percent/100; const normal=new THREE.Vector3(axis==='x'?1:0,axis==='y'?1:0,axis==='z'?1:0); if(state.section.flipped)normal.negate(); const plane=new THREE.Plane(normal,-pos*(state.section.flipped?-1:1));
   for(const objs of state.meshesById.values()) for(const o of objs) o.material.clippingPlanes=state.section.enabled?[plane]:[]; requestRender();
 }
-function addMeasurePoint(point) { state.measurePoints.push(point.clone()); if(state.measurePoints.length===2){const THREE=state.THREE,g=new THREE.BufferGeometry().setFromPoints(state.measurePoints),m=new THREE.LineBasicMaterial({color:0xff8b18,depthTest:false}),line=new THREE.Line(g,m);line.renderOrder=999;state.scene.add(line);state.measureLine=line;const d=state.measurePoints[0].distanceTo(state.measurePoints[1]);els.measureLabel.textContent=`${d.toFixed(3)} m`;els.measureLabel.classList.remove('hidden');toast(`Khoảng cách: ${d.toFixed(3)} m`);state.measurePoints=[];requestRender();}else toast('Chọn điểm thứ hai để đo.'); }
-function clearMeasure(){if(state.measureLine){state.scene.remove(state.measureLine);state.measureLine.geometry.dispose();state.measureLine.material.dispose();state.measureLine=null;}els.measureLabel.classList.add('hidden');}
-function updateMeasureLabel(){if(!state.measureLine||!state.camera)return;const p=state.measureLine.geometry.attributes.position;const v=new state.THREE.Vector3((p.getX(0)+p.getX(1))/2,(p.getY(0)+p.getY(1))/2,(p.getZ(0)+p.getZ(1))/2).project(state.camera);const r=els.canvas.getBoundingClientRect();els.measureLabel.style.left=`${(v.x*.5+.5)*r.width}px`;els.measureLabel.style.top=`${(-v.y*.5+.5)*r.height}px`;}
+function addMeasurePoint(point) { state.measurePoints.push(point.clone()); if(state.measurePoints.length===2){const THREE=state.THREE,g=new THREE.BufferGeometry().setFromPoints(state.measurePoints),m=new THREE.LineBasicMaterial({color:0xff8b18,depthTest:false}),line=new THREE.Line(g,m);line.renderOrder=999;state.scene.add(line);state.measureLine=line;const d=state.measurePoints[0].distanceTo(state.measurePoints[1]);setText(els.measureLabel,`${d.toFixed(3)} m`);els.measureLabel?.classList.remove('hidden');toast(`Khoảng cách: ${d.toFixed(3)} m`);state.measurePoints=[];requestRender();}else toast('Chọn điểm thứ hai để đo.'); }
+function clearMeasure(){if(state.measureLine){state.scene.remove(state.measureLine);state.measureLine.geometry.dispose();state.measureLine.material.dispose();state.measureLine=null;}els.measureLabel?.classList.add('hidden');}
+function updateMeasureLabel(){if(!state.measureLine||!state.camera||!els.measureLabel||!els.canvas)return;const p=state.measureLine.geometry.attributes.position;const v=new state.THREE.Vector3((p.getX(0)+p.getX(1))/2,(p.getY(0)+p.getY(1))/2,(p.getZ(0)+p.getZ(1))/2).project(state.camera);const r=els.canvas.getBoundingClientRect();els.measureLabel.style.left=`${(v.x*.5+.5)*r.width}px`;els.measureLabel.style.top=`${(-v.y*.5+.5)*r.height}px`;}
 
 // ---------- UI rendering ----------
 function renderTree(filter='') {
@@ -243,15 +401,35 @@ function validateModel(){const issues=[];if(!/ISO-10303-21\s*;/i.test(state.sour
 // ---------- Load/export ----------
 async function openFile(file) {
   if(!file)return;if(!/\.ifc$/i.test(file.name)){toast('Bản này hỗ trợ tệp .ifc STEP. Hãy giải nén .ifczip trước.','warning');return;}
-  setLoading(true,'Đang đọc mô hình',file.name,5);els.welcome.classList.add('hidden');clearModel();state.file=file;state.buffer=await file.arrayBuffer();state.sourceText=new TextDecoder('utf-8').decode(state.buffer);state.modified.clear();state.undo=[];state.redo=[];updateHistoryButtons();
-  try{parseIfcText(state.sourceText);els.progress.style.width='18%';els.loadingDetail.textContent=`Đã lập chỉ mục ${state.records.size.toLocaleString('vi-VN')} bản ghi IFC`;renderTree();await initViewer();els.progress.style.width='25%';
-    try{await loadGeometry(state.buffer);}catch(err){console.error(err);toast('Không tải được hình học từ CDN IFClite; chế độ dữ liệu/thuộc tính vẫn hoạt động.','warning',6500);}
-    state.modelName.textContent=file.name;els.entityCount.textContent=`${state.records.size.toLocaleString('vi-VN')} bản ghi`;enableModelTools(true);setLoading(false);setStatus(`Đã mở ${file.name}`);toast(`Đã mở ${file.name}`);renderProperties(null);
-  }catch(err){console.error(err);setLoading(false);setStatus('Lỗi mở mô hình','error');toast(`Lỗi: ${err.message}`,'error',7000);els.welcome.classList.remove('hidden');}
+  setLoading(true,'Đang đọc mô hình',file.name,5);els.welcome?.classList.add('hidden');clearModel();state.file=file;state.buffer=await file.arrayBuffer();state.sourceText=new TextDecoder('utf-8').decode(state.buffer);state.modified.clear();state.undo=[];state.redo=[];updateHistoryButtons();
+  try{parseIfcText(state.sourceText);updateProgress(`Đã lập chỉ mục ${state.records.size.toLocaleString('vi-VN')} bản ghi IFC`,18);renderTree();await initViewer();updateProgress('Đang khởi tạo bộ dựng hình IFC…',25);
+    try{await loadGeometry(state.buffer);}catch(err){console.error(err);toast(err.message || 'Không tải được hình học IFClite; chế độ dữ liệu/thuộc tính vẫn hoạt động.','warning',9000);}
+    setText(els.modelName,file.name);setText(els.entityCount,`${state.records.size.toLocaleString('vi-VN')} bản ghi`);enableModelTools(true);setLoading(false);setStatus(`Đã mở ${file.name}`);toast(`Đã mở ${file.name}`);renderProperties(null);
+  }catch(err){console.error(err);setLoading(false);setStatus('Lỗi mở mô hình','error');toast(`Lỗi: ${err.message}`,'error',7000);els.welcome?.classList.remove('hidden');}
 }
 function download(blob,name){const a=document.createElement('a'),url=URL.createObjectURL(blob);a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 function exportIfc(){if(!state.file)return;const text=exportIfcText();download(new Blob([text],{type:'application/x-step'}),state.file.name.replace(/\.ifc$/i,'_edited.ifc'));toast(`Đã xuất IFC với ${state.modified.size} bản ghi thay đổi.`);}
-async function exportGlb(){if(!state.geometryProcessor||!state.buffer){toast('Hình học IFClite chưa sẵn sàng.','warning');return;}try{setLoading(true,'Đang xuất GLB','Đóng gói hình học…',40);const glb=state.geometryProcessor.exportGlb(new Uint8Array(state.buffer),true,new Uint32Array(),new Uint32Array(),'');download(new Blob([new Uint8Array(glb)],{type:'model/gltf-binary'}),state.file.name.replace(/\.ifc$/i,'.glb'));setLoading(false);toast('Đã xuất GLB.');}catch(e){setLoading(false);toast(`Không xuất được GLB: ${e.message}`,'error');}}
+async function exportGlb(){
+  if(!state.buffer||!state.meshesById.size){toast('Hình học IFClite chưa sẵn sàng.','warning');return;}
+  try{
+    setLoading(true,'Đang xuất GLB','Đóng gói hình học…',40);
+    let glb;
+    // Use IFClite's Rust exporter when the high-level processor is available.
+    if(state.geometryProcessor?.exportGlb){
+      try{glb=state.geometryProcessor.exportGlb(new Uint8Array(state.buffer),true,new Uint32Array(),new Uint32Array(),'');}
+      catch(error){console.warn('IFClite GLB exporter fallback:',error);}
+    }
+    // Direct-WASM/static-host fallback: export the already rendered Three scene.
+    if(!glb){
+      updateProgress('Đang xuất khung cảnh Three.js…',65);
+      const {GLTFExporter}=await import('three/addons/exporters/GLTFExporter.js');
+      const exporter=new GLTFExporter();
+      glb=await exporter.parseAsync(state.modelGroup,{binary:true,onlyVisible:true,trs:false});
+    }
+    download(new Blob([glb instanceof ArrayBuffer?glb:new Uint8Array(glb)],{type:'model/gltf-binary'}),state.file.name.replace(/\.ifc$/i,'.glb'));
+    setLoading(false);toast('Đã xuất GLB.');
+  }catch(e){setLoading(false);toast(`Không xuất được GLB: ${e.message}`,'error');}
+}
 
 // ---------- Commands ----------
 function setMode(mode){state.mode=mode;$$('[data-mode]').forEach(x=>x.classList.toggle('active',x.dataset.mode===mode));els.canvas.style.cursor=mode==='measure'?'crosshair':'default';if(mode!=='measure'){state.measurePoints=[];clearMeasure();}toast(mode==='measure'?'Chọn hai điểm trên mô hình để đo.':'Chế độ chọn.');}
